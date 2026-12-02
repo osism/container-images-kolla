@@ -1,0 +1,116 @@
+From be1129e1c94675ca45630ec6931a9e8dbf46bbd2 Mon Sep 17 00:00:00 2001
+From: Roger Luethi <luethi@osism.tech>
+Date: Wed, 2 Dec 2026 15:24:49 +0100
+Subject: [PATCH] keymgr: Honour domain IDs in key transfer
+
+Transferring an encrypted volume to another project (microversion 3.70)
+moves its encryption key through a secret owned by the cinder service.
+KeyTransfer builds that service context from [keystone_authtoken], but
+it reads only user_domain_name and project_domain_name.
+
+keystonemiddleware accepts the domains by ID as well, and deployments
+that configure them that way (kolla-ansible renders user_domain_id and
+project_domain_id only) leave both names unset. The service then asks
+Keystone for a token scoped to a project name without a domain, which
+Keystone refuses with "Expecting to find domain in project". As a
+result, on such a deployment:
+
+* An encrypted volume cannot be transferred to another project at all.
+  POST /v3/volume-transfers fails with HTTP 500 for every encrypted
+  volume. Transfer is the only API that moves a volume between
+  projects, so users have no supported way to hand over an encrypted
+  volume. Unencrypted volumes are not affected.
+* The log points at the wrong component. castellan reports an error
+  creating the Barbican client, and cinder adds that the service
+  "likely lacks the privilege to create secrets". The request never
+  reaches Barbican, so operators chasing Barbican ACLs or policy will
+  not find the cause.
+
+The failed create rolls back its transfer record, so no volume is left
+in an intermediate state.
+
+Pass user_domain_id and project_domain_id to KeystonePassword next to
+the names. keystoneauth uses whichever of the two is set, so
+deployments that configure names keep working unchanged.
+
+Upstream CI does not catch this because devstack writes the domain
+names into every service's [keystone_authtoken].
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Roger Luethi <luethi@osism.tech>
+---
+ cinder/keymgr/transfer.py                     |  2 ++
+ cinder/tests/unit/keymgr/test_transfer.py     | 30 +++++++++++++++++++
+ ...e-transfer-domain-id-c5eb0af3fbb3cd36.yaml |  7 +++++
+ 3 files changed, 39 insertions(+)
+ create mode 100644 releasenotes/notes/fix-encrypted-volume-transfer-domain-id-c5eb0af3fbb3cd36.yaml
+
+diff --git a/cinder/keymgr/transfer.py b/cinder/keymgr/transfer.py
+index cceda1aea..53649b1f6 100644
+--- a/cinder/keymgr/transfer.py
++++ b/cinder/keymgr/transfer.py
+@@ -35,8 +35,10 @@ class KeyTransfer(object):
+             password=conf.keystone_authtoken.password,
+             auth_url=conf.keystone_authtoken.auth_url,
+             username=conf.keystone_authtoken.username,
++            user_domain_id=conf.keystone_authtoken.user_domain_id,
+             user_domain_name=conf.keystone_authtoken.user_domain_name,
+             project_name=conf.keystone_authtoken.project_name,
++            project_domain_id=conf.keystone_authtoken.project_domain_id,
+             project_domain_name=conf.keystone_authtoken.project_domain_name)
+ 
+     @property
+diff --git a/cinder/tests/unit/keymgr/test_transfer.py b/cinder/tests/unit/keymgr/test_transfer.py
+index 2e058c249..270a035b7 100644
+--- a/cinder/tests/unit/keymgr/test_transfer.py
++++ b/cinder/tests/unit/keymgr/test_transfer.py
+@@ -163,6 +163,36 @@ class KeyTransferTestCase(test.TestCase):
+     def test_transfer_delete(self):
+         self._test_transfer_from_cinder_to_user(transfer.transfer_delete)
+ 
++    def test_service_context_domain_ids(self):
++        self.conf.set_override('project_name', 'service',
++                               group='keystone_authtoken')
++        self.conf.set_override('user_domain_id', 'default',
++                               group='keystone_authtoken')
++        self.conf.set_override('project_domain_id', 'default',
++                               group='keystone_authtoken')
++
++        service_context = transfer.KeyTransfer(self.conf).service_context
++
++        self.assertEqual('default', service_context.user_domain_id)
++        self.assertEqual('default', service_context.project_domain_id)
++        self.assertIsNone(service_context.user_domain_name)
++        self.assertIsNone(service_context.project_domain_name)
++
++    def test_service_context_domain_names(self):
++        self.conf.set_override('project_name', 'service',
++                               group='keystone_authtoken')
++        self.conf.set_override('user_domain_name', 'Default',
++                               group='keystone_authtoken')
++        self.conf.set_override('project_domain_name', 'Default',
++                               group='keystone_authtoken')
++
++        service_context = transfer.KeyTransfer(self.conf).service_context
++
++        self.assertEqual('Default', service_context.user_domain_name)
++        self.assertEqual('Default', service_context.project_domain_name)
++        self.assertIsNone(service_context.user_domain_id)
++        self.assertIsNone(service_context.project_domain_id)
++
+ 
+ class KeyTransferFixedKeyTestCase(KeyTransferTestCase):
+     OLD_ENCRYPTION_KEY_ID = constants.FIXED_KEY_ID
+diff --git a/releasenotes/notes/fix-encrypted-volume-transfer-domain-id-c5eb0af3fbb3cd36.yaml b/releasenotes/notes/fix-encrypted-volume-transfer-domain-id-c5eb0af3fbb3cd36.yaml
+new file mode 100644
+index 000000000..a06b783b7
+--- /dev/null
++++ b/releasenotes/notes/fix-encrypted-volume-transfer-domain-id-c5eb0af3fbb3cd36.yaml
+@@ -0,0 +1,7 @@
++---
++fixes:
++  - |
++    Transferring an encrypted volume no longer fails with HTTP 500 when the
++    ``[keystone_authtoken]`` section identifies the service user's and
++    project's domains by ID (``user_domain_id``, ``project_domain_id``)
++    instead of by name. The key transfer now passes both forms to Keystone.
