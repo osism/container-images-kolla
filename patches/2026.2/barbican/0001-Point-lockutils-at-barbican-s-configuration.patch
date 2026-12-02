@@ -1,0 +1,164 @@
+From 6dcad900238bbd1c02f452799b1b995664be86e5 Mon Sep 17 00:00:00 2001
+From: Roger Luethi <luethi@osism.tech>
+Date: Wed, 2 Dec 2026 15:59:39 +0100
+Subject: [PATCH] Point lockutils at barbican's configuration
+
+barbican.common.config builds its own ConfigOpts and replaces the
+global cfg.CONF with it. oslo_concurrency.lockutils binds cfg.CONF once,
+when it is first imported, and reads [oslo_concurrency] from that
+object. barbican therefore relies on lockutils being imported after
+barbican.common.config.
+
+Commit b8743d37 ("Introduce Guru Meditation Reports into Barbican")
+re-sorted the imports of barbican-worker, barbican-keystone-listener
+and barbican-retry, so oslo_service.service, which imports lockutils,
+now comes first. lockutils then holds the original, never parsed
+cfg.CONF and never sees the lock_path from barbican.conf.
+
+This breaks barbican-worker when oslo.messaging's queue manager is
+enabled ([oslo_messaging_rabbit] use_queue_manager = true) and stream
+fanout is disabled (rabbit_stream_fanout = false). The RPC server's
+fanout consumer then takes an external lock in QManager.get(), lockutils
+finds no lock_path and raises RequiredOptError, and the worker child
+exits with status 1. The service launcher forks a new child, which
+fails the same way, indefinitely:
+
+* Asynchronous order processing ([queue] enable = true) cannot be relied
+  on. Orders submitted to barbican-api can stay PENDING, because no
+  worker child lives long enough to process them.
+* The traceback is written to stderr only. The service log shows just
+  "Child N exited with status 1", and a lock_path set in barbican.conf
+  appears to be ignored, which hides the cause.
+* Container health checks that look for the worker's AMQP connection
+  stay red, and the crash loop keeps reconnecting to the message bus.
+
+kolla-ansible, for example, enables use_queue_manager for barbican, so
+a deployment that also turns off stream fanout hits this on every
+worker start.
+
+Register the oslo.concurrency options on barbican's configuration and
+point lockutils.CONF at it where cfg.CONF is replaced, so lockutils
+uses barbican's configuration regardless of import order.
+oslo.concurrency was a transitive dependency only; list it in
+requirements.txt now that barbican imports it directly.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Roger Luethi <luethi@osism.tech>
+---
+ barbican/common/config.py                     | 11 ++++++
+ barbican/tests/common/test_config.py          | 39 +++++++++++++++++++
+ ...-lockutils-lock-path-63a30545f822893d.yaml | 10 +++++
+ requirements.txt                              |  1 +
+ 4 files changed, 61 insertions(+)
+ create mode 100644 barbican/tests/common/test_config.py
+ create mode 100644 releasenotes/notes/fix-lockutils-lock-path-63a30545f822893d.yaml
+
+diff --git a/barbican/common/config.py b/barbican/common/config.py
+index 1cfd8fce..b777f66d 100644
+--- a/barbican/common/config.py
++++ b/barbican/common/config.py
+@@ -20,6 +20,8 @@ Configuration setup for Barbican.
+ import logging
+ import os
+ 
++from oslo_concurrency import lockutils
++from oslo_concurrency import opts as lockutils_opts
+ from oslo_config import cfg
+ from oslo_config import types
+ from oslo_db import options as db_options
+@@ -234,6 +236,12 @@ def parse_args(conf, args=None, usage=None, default_config_files=None):
+     # only. No need to keep re-assigning it with separate plugin conf usage
+     if not _CONFIG_PARSED_ONCE:
+         cfg.CONF = conf
++        # lockutils bound cfg.CONF when it was first imported, which may
++        # have happened before the assignment above (e.g. through
++        # oslo_service). It would then never see [oslo_concurrency] from
++        # barbican's configuration, and external locks fail for lack of a
++        # lock_path. Point it at the same configuration.
++        lockutils.CONF = conf
+         _CONFIG_PARSED_ONCE = True
+ 
+ 
+@@ -259,6 +267,9 @@ def new_config():
+     conf.register_group(quota_opt_group)
+     conf.register_opts(quota_opts, group=quota_opt_group)
+ 
++    for group, opts in lockutils_opts.list_opts():
++        conf.register_opts(opts, group=group)
++
+     # Update default values from libraries that carry their own oslo.config
+     # initialization and configuration.
+     set_middleware_defaults()
+diff --git a/barbican/tests/common/test_config.py b/barbican/tests/common/test_config.py
+new file mode 100644
+index 00000000..b464316c
+--- /dev/null
++++ b/barbican/tests/common/test_config.py
+@@ -0,0 +1,39 @@
++# Licensed under the Apache License, Version 2.0 (the "License"); you may
++# not use this file except in compliance with the License. You may obtain
++# a copy of the License at
++#
++#      http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++# License for the specific language governing permissions and limitations
++# under the License.
++
++from unittest import mock
++
++from oslo_concurrency import lockutils
++from oslo_config import cfg
++
++from barbican.common import config
++from barbican.tests import utils
++
++
++class WhenTestingLockutilsConfig(utils.BaseTestCase):
++
++    def test_parse_args_points_lockutils_at_barbican_config(self):
++        # Simulate lockutils having been imported before barbican's
++        # configuration replaced cfg.CONF: it holds a separate object.
++        stale_conf = cfg.ConfigOpts()
++        conf = config.new_config()
++
++        with mock.patch.object(config, '_CONFIG_PARSED_ONCE', False), \
++                mock.patch.object(cfg, 'CONF', stale_conf), \
++                mock.patch.object(lockutils, 'CONF', stale_conf):
++            config.parse_args(conf, default_config_files=[])
++            conf.set_override('lock_path', '/barbican/locks',
++                              group='oslo_concurrency')
++
++            self.assertIs(conf, lockutils.CONF)
++            self.assertEqual('/barbican/locks',
++                             lockutils.CONF.oslo_concurrency.lock_path)
+diff --git a/releasenotes/notes/fix-lockutils-lock-path-63a30545f822893d.yaml b/releasenotes/notes/fix-lockutils-lock-path-63a30545f822893d.yaml
+new file mode 100644
+index 00000000..5b333f6c
+--- /dev/null
++++ b/releasenotes/notes/fix-lockutils-lock-path-63a30545f822893d.yaml
+@@ -0,0 +1,10 @@
++---
++fixes:
++  - |
++    ``barbican-worker``, ``barbican-keystone-listener`` and
++    ``barbican-retry`` now read ``[oslo_concurrency] lock_path`` from
++    barbican's configuration again. Since the 2026.2 release they could
++    miss it depending on import order, and ``barbican-worker`` child
++    processes exited with ``RequiredOptError`` and were restarted in a
++    loop when ``[oslo_messaging_rabbit] use_queue_manager`` was enabled
++    and ``rabbit_stream_fanout`` was disabled.
+diff --git a/requirements.txt b/requirements.txt
+index 7968407d..0910aca6 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -6,6 +6,7 @@ alembic>=0.8.10 # MIT
+ cffi>=1.7.0 # MIT
+ cryptography>=2.1 # BSD/Apache-2.0
+ jsonschema>=3.2.0 # MIT
++oslo.concurrency>=3.26.0 # Apache-2.0
+ oslo.config>=6.4.0 # Apache-2.0
+ oslo.context>=2.22.0 # Apache-2.0
+ oslo.db>=4.27.0 # Apache-2.0
