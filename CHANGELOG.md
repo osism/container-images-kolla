@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 This file was started on December 08, 2025. Changes prior to this date are not included in the CHANGELOG.
 
+## [v0.20261202.1] - 2026-12-02
+
+### Added
+- Add preview builds for the unreleased 2026.2 OpenStack release, carrying patches for ironic, keystone, kolla, neutron-dynamic-routing and nova, and support kolla's new kolla/docker image-definition layout (osism/container-images-kolla@55fecdb, osism/container-images-kolla@6c461f7)
+
+### Changed
+- Build 2026.2 images with BuildKit via docker buildx instead of the classic builder, dropping the squash patch since BuildKit does not support squashing (osism/container-images-kolla#847)
+- Build 2026.2 images without a compiler toolchain in openstack-base, reducing image size (osism/container-images-kolla#849)
+
+### Fixed
+- Fix RabbitMQ queue leak in ironic-neutron-agent by naming the notification pool after the agent hostname instead of a per-process UUID, on 2024.1, 2024.2, 2025.1 and 2025.2 (osism/container-images-kolla#843)
+- Fix keystone 2026.1 image build merging two RUN instructions due to a stray line continuation (osism/container-images-kolla#846)
+- Fix cinder image-volume clone optimization filters when a backend supports `clone_across_pools` (osism/container-images-kolla#844)
+- Purge the full compiler toolchain after building mysqlclient in horizon, instead of leaving gcc, g++ and make in the image layer (osism/container-images-kolla#851)
+- Backport glance service user authentication to cinder 2025.1, fixing image upload failures with `image_upload_use_cinder_backend` enabled (osism/container-images-kolla#853)
+- Check Pure Storage FlashArray SDK responses on cinder volume and snapshot operations, so array limit or other failures are no longer silently reported as success (osism/container-images-kolla#825)
+
+### Removed
+- Drop keystone 2024.1 patch rejecting delegated tokens (OAuth1, EC2, app credentials) from managing trusts, application credentials, and OAuth1 authorization, now merged upstream (osism/container-images-kolla#840)
+- Drop keystone 2024.1 patch rejecting delegated tokens (app credentials, EC2) from token-method reauthentication, now merged upstream (osism/container-images-kolla#841)
+
+### Dependencies
+- pyyaml 6.0.3 → 6.0.4 (osism/container-images-kolla#850)
+- ansible 14.5.0 → 14.6.0 (osism/container-images-kolla#836)
+- packaging 26.3 → 26.4 (osism/container-images-kolla#852)
+- loguru 0.7.3 → 0.8.0 (osism/container-images-kolla#839)
+
 ## [v0.20261111.0] - 2026-11-11
 
 ### Changed
