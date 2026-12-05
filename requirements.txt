@@ -2,7 +2,7 @@ HiYaPyCo==0.7.0
 Jinja2==3.1.6
 Mako==1.4.3
 PyYAML==6.0.4
-ansible==14.7.0
+ansible==15.1.0
 docker==7.2.0
 loguru==0.8.0
 packaging==26.4
