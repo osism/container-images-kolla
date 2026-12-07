@@ -1,0 +1,447 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rodolfo Alonso Hernandez <ralonsoh@redhat.com>
+Date: Fri, 20 Mar 2026 17:40:49 +0100
+Subject: [PATCH 1/3] [OVN] Update the parent hostname in the virtual ports
+
+The OVN virtual ports should not have a port bindings host defined.
+This is used by the mechanism driver to bind the port to a host.
+Instead, in order to inform to the user (admin user or able to read
+the VIF details) where the parent port with the virtual IP is bound
+and transmitting data, the Neutron port will have a VIF details
+key named "parent_hostname" with this information.
+
+This new key will be also populated in the ``Logical_Switch_Port``
+external_ids dictionary, under the key "neutron:parent_hostname".
+
+This patch also implements an OVN maintenance method to migrate the
+current virtual ports information:
+* Removes the port binding host information.
+* Add the VIF details "parent_hostname" information.
+* Adds the ``Logical_Switch_Port`` "neutron:parent_hostname" key.
+* Removes the ``Logical_Switch_Port`` "neutron:host_id" key.
+
+Closes-Bug: #2144312
+Signed-off-by: Rodolfo Alonso Hernandez <ralonsoh@redhat.com>
+Change-Id: I4a994fa599bec6ea8c830347aca365d8f8e6dfdf
+(cherry picked from commit c65c18a6d2259332f4f526d1dc4b9799636a1197)
+---
+ neutron/common/ovn/constants.py               |  1 +
+ .../drivers/ovn/mech_driver/mech_driver.py    | 25 -------
+ .../ovn/mech_driver/ovsdb/maintenance.py      | 32 +++++++++
+ .../ovn/mech_driver/ovsdb/ovn_client.py       | 25 +++++++
+ .../ovn/mech_driver/ovsdb/ovsdb_monitor.py    |  4 +-
+ neutron/plugins/ml2/plugin.py                 | 10 +--
+ .../ovn/mech_driver/ovsdb/test_maintenance.py | 36 ++++++++++
+ .../mech_driver/ovsdb/test_ovsdb_monitor.py   | 69 ++++++++++---------
+ ...port-parent-hostname-1f8194d2ef719d23.yaml |  7 ++
+ 9 files changed, 146 insertions(+), 63 deletions(-)
+ create mode 100644 releasenotes/notes/ovn-virtual-port-parent-hostname-1f8194d2ef719d23.yaml
+
+diff --git a/neutron/common/ovn/constants.py b/neutron/common/ovn/constants.py
+index ace5fcb803..8c3cf12642 100644
+--- a/neutron/common/ovn/constants.py
++++ b/neutron/common/ovn/constants.py
+@@ -54,6 +54,7 @@ OVN_LIVENESS_CHECK_EXT_ID_KEY = 'neutron:liveness_check_at'
+ METADATA_LIVENESS_CHECK_EXT_ID_KEY = 'neutron:metadata_liveness_check_at'
+ OVN_PORT_BINDING_PROFILE = portbindings.PROFILE
+ OVN_HOST_ID_EXT_ID_KEY = 'neutron:host_id'
++OVN_PARENT_HOSTNAME_EXT_ID_KEY = 'neutron:parent_hostname'
+ OVN_LRSR_EXT_ID_KEY = 'neutron:is_static_route'
+ OVN_FIP_DISTRIBUTED_KEY = 'neutron:fip-distributed'
+ OVN_ADDRESS_GROUP_ID_KEY = 'neutron:address_group_id'
+diff --git a/neutron/plugins/ml2/drivers/ovn/mech_driver/mech_driver.py b/neutron/plugins/ml2/drivers/ovn/mech_driver/mech_driver.py
+index 52c0ddfcca..f22e88ba1e 100644
+--- a/neutron/plugins/ml2/drivers/ovn/mech_driver/mech_driver.py
++++ b/neutron/plugins/ml2/drivers/ovn/mech_driver/mech_driver.py
+@@ -1223,31 +1223,6 @@ class OVNMechanismDriver(api.MechanismDriver):
+                                     vif_details)
+                 break
+ 
+-    def update_virtual_port_host(self, port_id, chassis_id):
+-        if chassis_id:
+-            hostname = self.sb_ovn.db_get(
+-                'Chassis', chassis_id, 'hostname').execute(check_error=True)
+-        else:
+-            hostname = ''
+-
+-        # Updates neutron database with hostname for virtual port
+-        context = n_context.get_admin_context()
+-        self._plugin.update_virtual_port_host(context, port_id, hostname)
+-        db_port = self._plugin.get_port(context, port_id)
+-        check_rev_cmd = self.nb_ovn.check_revision_number(
+-            port_id, db_port, ovn_const.TYPE_PORTS)
+-        # Updates OVN NB database with hostname for lsp virtual port
+-        with self.nb_ovn.transaction(check_error=True) as txn:
+-            ext_ids = ('external_ids',
+-                       {ovn_const.OVN_HOST_ID_EXT_ID_KEY: hostname})
+-            txn.add(
+-                self.nb_ovn.db_set(
+-                    'Logical_Switch_Port', port_id, ext_ids))
+-            txn.add(check_rev_cmd)
+-        if check_rev_cmd.result == ovn_const.TXN_COMMITTED:
+-            ovn_revision_numbers_db.bump_revision(context, db_port,
+-                                                  ovn_const.TYPE_PORTS)
+-
+     def get_workers(self):
+         """Get any worker instances that should have their own process
+ 
+diff --git a/neutron/plugins/ml2/drivers/ovn/mech_driver/ovsdb/maintenance.py b/neutron/plugins/ml2/drivers/ovn/mech_driver/ovsdb/maintenance.py
+index 3d56a62cd7..d734d4f6db 100644
+--- a/neutron/plugins/ml2/drivers/ovn/mech_driver/ovsdb/maintenance.py
++++ b/neutron/plugins/ml2/drivers/ovn/mech_driver/ovsdb/maintenance.py
+@@ -1348,6 +1348,38 @@ class DBInconsistenciesPeriodics(SchemaAwarePeriodicsBase):
+ 
+         raise periodics.NeverAgain()
+ 
++    # TODO(ralonsoh): to remove in H+3=K (2028.1) cycle (2nd next SLURP
++    # release)
++    @has_lock_periodic(
++        periodic_run_limit=ovn_const.MAINTENANCE_TASK_RETRY_LIMIT,
++        spacing=ovn_const.MAINTENANCE_ONE_RUN_TASK_SPACING,
++        run_immediately=True)
++    def update_virtual_port_parent_hostname(self):
++        """Virtual ports should have parent_hostname, NOT portbinding.host"""
++        # 1. List and store all virtual ports with
++        # "external_ids:neutron:host_id"
++        lsp_with_host_id = []
++        for lsp in self._nb_idl.lsp_list().execute(check_error=True):
++            if lsp.type != ovn_const.LSP_TYPE_VIRTUAL:
++                continue
++
++            if lsp.external_ids.get(ovn_const.OVN_HOST_ID_EXT_ID_KEY):
++                lsp_with_host_id.append(lsp)
++
++        # 2. For all these LSPs, **if present** during this second loop,
++        # (2.1) update the LSP.external_ids dictionary, (2.2) remove the
++        # Neutron port host and (2.3) update the Neutron port VIF details.
++        admin_context = n_context.get_admin_context()
++        for lsp in lsp_with_host_id:
++            host_id = lsp.external_ids[ovn_const.OVN_HOST_ID_EXT_ID_KEY]
++            self._ovn_client.update_virtual_port_parent_host(
++                admin_context, lsp.name, hostname=host_id)
++            self._nb_idl.db_remove(
++                'Logical_Switch_Port', lsp.uuid, 'external_ids',
++                ovn_const.OVN_HOST_ID_EXT_ID_KEY).execute(check_error=True)
++
++        raise periodics.NeverAgain()
++
+ 
+ class HashRingHealthCheckPeriodics:
+ 
+diff --git a/neutron/plugins/ml2/drivers/ovn/mech_driver/ovsdb/ovn_client.py b/neutron/plugins/ml2/drivers/ovn/mech_driver/ovsdb/ovn_client.py
+index f185a59b8b..1695586d21 100644
+--- a/neutron/plugins/ml2/drivers/ovn/mech_driver/ovsdb/ovn_client.py
++++ b/neutron/plugins/ml2/drivers/ovn/mech_driver/ovsdb/ovn_client.py
+@@ -854,6 +854,31 @@ class OVNClient:
+         if check_rev_cmd.result == ovn_const.TXN_COMMITTED:
+             db_rev.bump_revision(context, port, ovn_const.TYPE_PORTS)
+ 
++    def update_virtual_port_parent_host(self, context, port_id,
++                                        chassis_id=None, hostname=None):
++        if chassis_id:
++            hostname = self._sb_idl.db_get(
++                'Chassis', chassis_id, 'hostname').execute(check_error=True)
++        else:
++            hostname = hostname or ''
++
++        # Updates neutron database with hostname for virtual port
++        self._plugin.update_virtual_port_parent_host(context, port_id,
++                                                     hostname)
++        db_port = self._plugin.get_port(context, port_id)
++        check_rev_cmd = self._nb_idl.check_revision_number(
++            port_id, db_port, ovn_const.TYPE_PORTS)
++        # Updates OVN NB database with the parent hostname for LSP virtual port
++        with self._nb_idl.transaction(check_error=True) as txn:
++            ext_ids = ('external_ids',
++                       {ovn_const.OVN_PARENT_HOSTNAME_EXT_ID_KEY: hostname})
++            txn.add(
++                self._nb_idl.db_set(
++                    'Logical_Switch_Port', port_id, ext_ids))
++            txn.add(check_rev_cmd)
++        if check_rev_cmd.result == ovn_const.TXN_COMMITTED:
++            db_rev.bump_revision(context, db_port, ovn_const.TYPE_PORTS)
++
+     def _delete_port(self, port_id, port_object=None):
+         ovn_port = self._nb_idl.lookup('Logical_Switch_Port', port_id)
+         ovn_network_name = ovn_port.external_ids.get(
+diff --git a/neutron/plugins/ml2/drivers/ovn/mech_driver/ovsdb/ovsdb_monitor.py b/neutron/plugins/ml2/drivers/ovn/mech_driver/ovsdb/ovsdb_monitor.py
+index 45da889caa..00947a41f8 100644
+--- a/neutron/plugins/ml2/drivers/ovn/mech_driver/ovsdb/ovsdb_monitor.py
++++ b/neutron/plugins/ml2/drivers/ovn/mech_driver/ovsdb/ovsdb_monitor.py
+@@ -611,6 +611,7 @@ class PortBindingUpdateVirtualPortsEvent(row_event.RowEvent):
+         events = (self.ROW_UPDATE, self.ROW_DELETE)
+         super().__init__(events, table, None)
+         self.event_name = 'PortBindingUpdateVirtualPortsEvent'
++        self.admin_context = neutron_context.get_admin_context()
+ 
+     def match_fn(self, event, row, old):
+         # This event should catch the events related to virtual parents (that
+@@ -655,7 +656,8 @@ class PortBindingUpdateVirtualPortsEvent(row_event.RowEvent):
+                 ovn_const.LSP_OPTIONS_VIRTUAL_PARENTS_KEY)
+             chassis_uuid = (row.chassis[0].uuid if
+                             row.chassis and virtual_parents else None)
+-        self.driver.update_virtual_port_host(row.logical_port, chassis_uuid)
++        self.driver._ovn_client.update_virtual_port_parent_host(
++            self.admin_context, row.logical_port, chassis_id=chassis_uuid)
+ 
+ 
+ class FIPAddDeleteEvent(row_event.RowEvent):
+diff --git a/neutron/plugins/ml2/plugin.py b/neutron/plugins/ml2/plugin.py
+index 6ae5d229bf..efbf7243c2 100644
+--- a/neutron/plugins/ml2/plugin.py
++++ b/neutron/plugins/ml2/plugin.py
+@@ -2160,11 +2160,11 @@ class Ml2Plugin(db_base_plugin_v2.NeutronDbPluginV2,
+ 
+     @utils.transaction_guard
+     @db_api.retry_if_session_inactive()
+-    def update_virtual_port_host(self, context, port_id, hostname):
+-        """Create a new portbinding register with the updated hostname
++    def update_virtual_port_parent_host(self, context, port_id, hostname):
++        """Create a new portbinding register with the updated parent hostname
+ 
+         A virtual port is not actually bound, therefore the portbinding default
+-        register is always VIF_TYPE_UNBOUND. However this method updates the
++        register is always VIF_TYPE_UNBOUND. However, this method updates the
+         host information to reflect where the associated port that is sending
+         or receiving traffic, using the VIP address, is hosted.
+         """
+@@ -2182,10 +2182,10 @@ class Ml2Plugin(db_base_plugin_v2.NeutronDbPluginV2,
+ 
+             attrs = {'port_id': port_id,
+                      'vnic_type': portbindings.VNIC_NORMAL,
+-                     'vif_details': {},
++                     'vif_details': {'parent_hostname': hostname},
+                      'profile': {},
+                      'vif_type': portbindings.VIF_TYPE_UNBOUND,
+-                     'host': hostname}
++                     'host': ''}
+             ports_obj.PortBinding(context, **attrs).create()
+ 
+     def _pre_delete_port(self, context, port_id, port_check, port=None):
+diff --git a/neutron/tests/functional/plugins/ml2/drivers/ovn/mech_driver/ovsdb/test_maintenance.py b/neutron/tests/functional/plugins/ml2/drivers/ovn/mech_driver/ovsdb/test_maintenance.py
+index 98f7841c23..47656da33b 100644
+--- a/neutron/tests/functional/plugins/ml2/drivers/ovn/mech_driver/ovsdb/test_maintenance.py
++++ b/neutron/tests/functional/plugins/ml2/drivers/ovn/mech_driver/ovsdb/test_maintenance.py
+@@ -34,6 +34,7 @@ from neutron.common.ovn import constants as ovn_const
+ from neutron.common.ovn import utils
+ from neutron.conf.plugins.ml2.drivers.ovn import ovn_conf as ovn_config
+ from neutron.db import ovn_revision_numbers_db as db_rev
++from neutron.objects import ports as ports_obj
+ from neutron.plugins.ml2.drivers.ovn.mech_driver.ovsdb.extensions import qos \
+     as qos_extension
+ from neutron.plugins.ml2.drivers.ovn.mech_driver.ovsdb import maintenance
+@@ -1607,6 +1608,41 @@ class TestMaintenance(_TestMaintenanceHelper):
+         self.assertIsNotNone(acl_v6_after)
+         self.assertIn(ag_as_name_v6, acl_v6_after.match)
+ 
++    def test_update_virtual_port_parent_hostname(self):
++        net = self._create_network(uuidutils.generate_uuid())
++        self._create_subnet(uuidutils.generate_uuid(), net['id'])
++        port = self._create_port(uuidutils.generate_uuid(), net['id'])
++
++        # Manually add the LSP.external_ids:neutron:host_id and the "virtual"
++        # type to the port.
++        ext_ids = {ovn_const.OVN_HOST_ID_EXT_ID_KEY: 'random_host'}
++        self.nb_api.db_set(
++            'Logical_Switch_Port', port['id'],
++            ('external_ids', ext_ids)).execute(check_error=True)
++        self.nb_api.db_set(
++            'Logical_Switch_Port', port['id'],
++            ('type', ovn_const.LSP_TYPE_VIRTUAL)).execute(check_error=True)
++
++        self.assertRaises(
++            periodics.NeverAgain,
++            self.maint.update_virtual_port_parent_hostname)
++
++        # Check the LSP.external_ids.
++        lsp = self.nb_api.lookup('Logical_Switch_Port', port['id'])
++        self.assertEqual(
++            'random_host',
++            lsp.external_ids[ovn_const.OVN_PARENT_HOSTNAME_EXT_ID_KEY])
++        self.assertIsNone(
++            lsp.external_ids.get(ovn_const.OVN_HOST_ID_EXT_ID_KEY))
++
++        # Check the VIF details and the port bindings host.
++        pbindings = ports_obj.PortBinding.get_objects(
++            self.context, port_id=port['id'])
++        self.assertEqual(1, len(pbindings))
++        self.assertEqual('random_host',
++                         pbindings[0].vif_details['parent_hostname'])
++        self.assertEqual('', pbindings[0].host)
++
+ 
+ class TestLogMaintenance(_TestMaintenanceHelper,
+                          test_log_driver.LogApiTestCaseBase):
+diff --git a/neutron/tests/functional/plugins/ml2/drivers/ovn/mech_driver/ovsdb/test_ovsdb_monitor.py b/neutron/tests/functional/plugins/ml2/drivers/ovn/mech_driver/ovsdb/test_ovsdb_monitor.py
+index 86f56a6490..845d3992a1 100644
+--- a/neutron/tests/functional/plugins/ml2/drivers/ovn/mech_driver/ovsdb/test_ovsdb_monitor.py
++++ b/neutron/tests/functional/plugins/ml2/drivers/ovn/mech_driver/ovsdb/test_ovsdb_monitor.py
+@@ -38,7 +38,7 @@ from neutron.common import utils as n_utils
+ from neutron.conf.plugins.ml2.drivers.ovn import ovn_conf
+ from neutron.db import ovn_hash_ring_db as db_hash_ring
+ from neutron.plugins.ml2.drivers.ovn.agent import neutron_agent
+-from neutron.plugins.ml2.drivers.ovn.mech_driver import mech_driver
++from neutron.plugins.ml2.drivers.ovn.mech_driver.ovsdb import ovn_client
+ from neutron.plugins.ml2.drivers.ovn.mech_driver.ovsdb import ovsdb_monitor
+ from neutron.tests.functional import base
+ from neutron.tests.functional.resources.ovsdb import events as test_events
+@@ -408,9 +408,8 @@ class TestNBDbMonitor(testlib_api.MySQLTestCaseMixin,
+         check = functools.partial(is_port_virtual_parents, port_id, vparents)
+         n_utils.wait_until_true(check, timeout=10)
+ 
+-    @mock.patch.object(mech_driver.OVNMechanismDriver,
+-                       'update_virtual_port_host')
+-    def test_virtual_port_host_update(self, mock_update_vip_host):
++    @mock.patch.object(ovn_client.OVNClient, 'update_virtual_port_parent_host')
++    def test_virtual_port_parent_host_update(self, mock_update_vip_phost):
+         # NOTE: because we can't simulate traffic from a port, this check is
+         # not done in this test. This test checks the VIP host is unset when
+         # the port allowed address pairs are removed.
+@@ -436,20 +435,21 @@ class TestNBDbMonitor(testlib_api.MySQLTestCaseMixin,
+         # when an ovn-controller detects traffic with the VIP and assign the
+         # port hosting the VIP as virtual parent.
+         self._set_port_binding_virtual_parent(vip['id'], port['id'])
+-        mock_update_vip_host.reset_mock()
++        mock_update_vip_phost.reset_mock()
+         data = {'port': {'allowed_address_pairs': []}}
+         req = self.new_update_request('ports', data, port['id'])
+         req.get_response(self.api)
+         self._check_port_binding_type(vip['id'], '')
+         self._check_port_virtual_parents(vip['id'], None)
+-        n_utils.wait_until_true(lambda: mock_update_vip_host.called,
++        n_utils.wait_until_true(lambda: mock_update_vip_phost.called,
+                                 timeout=10)
+         # The virtual port is no longer considered as virtual. The
+         # "Port_Binding" register is deleted.
+-        mock_update_vip_host.assert_called_once_with(vip['id'], None)
++        mock_update_vip_phost.assert_called_once_with(
++            mock.ANY, vip['id'], chassis_id=None)
+ 
+         # 3) Set again the allowed address pairs.
+-        mock_update_vip_host.reset_mock()
++        mock_update_vip_phost.reset_mock()
+         data = {'port': {'allowed_address_pairs': allowed_address_pairs}}
+         req = self.new_update_request('ports', data, port['id'])
+         req.get_response(self.api)
+@@ -457,32 +457,32 @@ class TestNBDbMonitor(testlib_api.MySQLTestCaseMixin,
+         # and the corresponding "virtual-parents".
+         self._check_port_binding_type(vip['id'], ovn_const.LSP_TYPE_VIRTUAL)
+         self._check_port_virtual_parents(vip['id'], port['id'])
+-        mock_update_vip_host.reset_mock()
++        mock_update_vip_phost.reset_mock()
+         self._delete('ports', vip['id'])
+-        n_utils.wait_until_true(lambda: mock_update_vip_host.called,
++        n_utils.wait_until_true(lambda: mock_update_vip_phost.called,
+                                 timeout=10)
+         # The virtual port is deleted and so the associated "Port_Binding".
+         # With OVN v22.03.3 sometimes 2 delete events are received with the
+         # same arguments.
+         # TODO(lajoskatona): check when new OVN version is out
+         # if this behaviour is changed.
+-        mock_update_vip_host.assert_called_with(vip['id'], None)
++        mock_update_vip_phost.assert_called_with(
++            mock.ANY, vip['id'], chassis_id=None)
+ 
+-    @mock.patch.object(mech_driver.OVNMechanismDriver,
+-                       'update_virtual_port_host')
+-    def test_non_virtual_port_no_host_update(self, mock_update_vip_host):
++    @mock.patch.object(ovn_client.OVNClient, 'update_virtual_port_parent_host')
++    def test_non_virtual_port_no_host_update(self, mock_update_vip_phost):
+         # The ``PortBindingUpdateVirtualPortsEvent`` delete event should affect
+         # only to virtual ports. This check is done for virtual ports in
+-        # ``test_virtual_port_host_update``.
++        # ``update_virtual_port_parent_host``.
+         port = self.create_port()
+         self._delete('ports', port['id'])
+         # We actively wait for 5 seconds for the ``Port_Binding`` event to
+         # arrive and be processed, but the port host must not be updated.
+         self.assertRaises(n_utils.WaitTimeout, n_utils.wait_until_true,
+-                          lambda: mock_update_vip_host.called, timeout=5)
++                          lambda: mock_update_vip_phost.called, timeout=5)
+ 
+-    def _check_port_host_set(self, port_id, host_id):
+-        # This function checks if given host_id matches the values in the
++    def _check_port_parent_host_set(self, port_id, hostname):
++        # This function checks if given hostname matches the values in the
+         # neutron DB as well as in the OVN DB for the port with given port_id
+         core_plugin = directory.get_plugin()
+ 
+@@ -491,11 +491,13 @@ class TestNBDbMonitor(testlib_api.MySQLTestCaseMixin,
+             self.context, filters={'id': [port_id]})[0]
+ 
+         # Get port from OVN DB
+-        bp = self._find_port_binding(port_id)
+-        ovn_host_id = bp.external_ids.get(ovn_const.OVN_HOST_ID_EXT_ID_KEY)
++        pb = self._find_port_binding(port_id)
++        ovn_pb_hostname = pb.external_ids.get(
++            ovn_const.OVN_PARENT_HOSTNAME_EXT_ID_KEY)
+ 
+-        # Check that both neutron and ovn are the same as given host_id
+-        return port[portbindings.HOST_ID] == host_id == ovn_host_id
++        # Check that both neutron and ovn are the same as given hostname
++        return port[portbindings.VIF_DETAILS][
++            'parent_hostname'] == hostname == ovn_pb_hostname
+ 
+     def _check_port_and_port_binding_revision_number(self, port_id):
+ 
+@@ -521,15 +523,17 @@ class TestNBDbMonitor(testlib_api.MySQLTestCaseMixin,
+             is_port_and_port_binding_same_revision_number,port_id)
+         n_utils.wait_until_true(check, timeout=10)
+ 
+-    def test_virtual_port_host_update_upon_failover(self):
++    def test_virtual_port_parent_host_update_upon_failover(self):
+         # NOTE: we can't simulate traffic, but we can simulate the event that
+         # would've been triggered by OVN, which is what we do.
+ 
+         # The test is based to test_virtual_port_host_update, though in this
+-        # test we actually test the OVNMechanismDriver.update_virtual_port_host
+-        # method, that updates the hostname in neutron and OVN
+-        # We do not extensively check if the allowed-address-pair is being kept
+-        # up-to-date, since test_virtual_port_host_update does this already.
++        # test we actually test the
++        # ``OVNMechanismDriver.update_virtual_port_parent_host`` method,
++        # that updates the parent hostname in the Neutron port VIF details and
++        # OVN. We do not extensively check if the allowed-address-pair is
++        # being kept up-to-date, since test_virtual_port_host_update does this
++        # already.
+ 
+         # 1) Setup a second chassis
+         second_chassis_name = 'ovs-host2'
+@@ -567,18 +571,19 @@ class TestNBDbMonitor(testlib_api.MySQLTestCaseMixin,
+         self._test_port_binding_and_status(ports[1]['id'], 'bind', 'ACTIVE')
+         self._check_port_and_port_binding_revision_number(vip['id'])
+ 
+-        # 6) For both ports, bind vip on parent and check hostname in DBs
++        # 6) For both ports, bind vip on parent and check parent hostname in
++        # DBs
+         for idx in range(len(ports)):
+             # Set port binding to the first port, and update the chassis
+             self._set_port_binding_virtual_parent(vip['id'], ports[idx]['id'])
+             self._check_port_and_port_binding_revision_number(vip['id'])
+ 
+-            # Check if the host_id has been updated in OVN and DB
++            # Check if the parent hostname has been updated in OVN and DB
+             # by the event that eventually calls for method
+-            # OVNMechanismDriver.update_virtual_port_host
++            # OVNMechanismDriver.update_virtual_port_parent_host
+             n_utils.wait_until_true(
+-                lambda: self._check_port_host_set(vip['id'], hosts[idx]),
+-                timeout=10)
++                lambda: self._check_port_parent_host_set(
++                    vip['id'], hosts[idx]), timeout=10)
+             self._check_port_and_port_binding_revision_number(vip['id'])
+ 
+     def _create_router(self):
+diff --git a/releasenotes/notes/ovn-virtual-port-parent-hostname-1f8194d2ef719d23.yaml b/releasenotes/notes/ovn-virtual-port-parent-hostname-1f8194d2ef719d23.yaml
+new file mode 100644
+index 0000000000..6de148b2be
+--- /dev/null
++++ b/releasenotes/notes/ovn-virtual-port-parent-hostname-1f8194d2ef719d23.yaml
+@@ -0,0 +1,7 @@
++---
++other:
++  - |
++    ML2/OVN virtual ports no longer store the host information in the
++    port binding ``host`` field. Instead, the host where the virtual port
++    is active is now reported in the VIF details under the
++    ``parent_hostname`` key.
