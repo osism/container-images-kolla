@@ -66,6 +66,12 @@ RUN apt-get update ${"\\"}
 
 {% set kolla_toolbox_packages_append = ['iputils-ping', 'traceroute'] %}
 
+## The kolla_toolbox module of kolla-ansible runs modules through ansible-runner since
+## https://review.opendev.org/c/openstack/kolla-ansible/+/980787, which osism/container-image-kolla-ansible
+## carries on 2025.1. Upstream adds ansible-runner to this image in
+## https://review.opendev.org/c/openstack/kolla/+/980788, which is not on 2025.1.
+{% set kolla_toolbox_pip_packages_append = ['ansible-runner'] %}
+
 {% set cinder_volume_packages_append = ['multipath-tools'] %}
 
 {% set cinder_volume_pip_packages = [ 'py-pure-client', 'infinisdk', 'python-linstor' ] %}
