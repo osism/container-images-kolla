@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Timon Schnell <timon.schnell@btc-it-services.com>
+Date: Mon, 16 Nov 2026 16:48:35 +0100
+Subject: [PATCH] Stop the health manager when a child process dies
+
+If the heartbeat listener ends, for example because bind_ip is not
+configured yet at startup, the health check keeps running alone, fails
+over every amphora once their heartbeats are stale and leaves the new
+ones unmonitored. Exit with an error instead, so the service manager
+restarts the health manager.
+
+Closes-Bug: #2174618
+Generated-By: Claude Opus 5.5
+Change-Id: Ie4d46e9023bc3a366523be3778d0260ba74646e7
+Signed-off-by: Timon Schnell <timon.schnell@btc-it-services.com>
+(cherry picked from commit 3de1a1aafd55d04f8effc36a9d8030529f2f28b5)
+---
+ octavia/cmd/health_manager.py                 | 28 +++++++++++++---
+ octavia/tests/unit/cmd/test_health_manager.py | 32 +++++++++++++++++--
+ ...h-manager-child-exit-1d413354caa04fc2.yaml |  7 ++++
+ 3 files changed, 61 insertions(+), 6 deletions(-)
+ create mode 100644 releasenotes/notes/fix-health-manager-child-exit-1d413354caa04fc2.yaml
+
+diff --git a/octavia/cmd/health_manager.py b/octavia/cmd/health_manager.py
+index 98ddd6dea..a6b8d8119 100644
+--- a/octavia/cmd/health_manager.py
++++ b/octavia/cmd/health_manager.py
+@@ -15,6 +15,7 @@
+ 
+ from functools import partial
+ import multiprocessing
++import multiprocessing.connection
+ import os
+ import signal
+ import sys
+@@ -115,18 +116,37 @@ def main():
+     LOG.info("Health manager check process starts:")
+     hm_health_check_proc.start()
+ 
++    def stop_processes():
++        exit_event.set()
++        if hm_health_check_proc.is_alive():
++            os.kill(hm_health_check_proc.pid, signal.SIGINT)
++        for process in processes:
++            process.join()
++
+     def process_cleanup(*args, **kwargs):
+         LOG.info("Health Manager exiting due to signal")
+-        exit_event.set()
+-        os.kill(hm_health_check_proc.pid, signal.SIGINT)
+-        hm_health_check_proc.join()
+-        hm_listener_proc.join()
++        stop_processes()
+ 
+     signal.signal(signal.SIGTERM, process_cleanup)
+     signal.signal(signal.SIGHUP, partial(
+         _handle_mutate_config, hm_listener_proc.pid, hm_health_check_proc.pid))
+ 
+     try:
++        # A child that ends on its own leaves the health manager half
++        # working, so stop the service and let the service manager
++        # restart it.
++        multiprocessing.connection.wait(
++            [process.sentinel for process in processes])
++        if not exit_event.is_set():
++            for process in processes:
++                if not process.is_alive():
++                    LOG.error('Health Manager process %(name)s exited '
++                              'unexpectedly with code %(code)s, stopping '
++                              'the Health Manager.',
++                              {'name': process.name,
++                               'code': process.exitcode})
++            stop_processes()
++            sys.exit(1)
+         for process in processes:
+             process.join()
+     except KeyboardInterrupt:
+diff --git a/octavia/tests/unit/cmd/test_health_manager.py b/octavia/tests/unit/cmd/test_health_manager.py
+index 1e38a6fd2..8d012d765 100644
+--- a/octavia/tests/unit/cmd/test_health_manager.py
++++ b/octavia/tests/unit/cmd/test_health_manager.py
+@@ -55,9 +55,10 @@ class TestHealthManagerCMD(base.TestCase):
+         health_manager.hm_health_check(mock_event)
+         mock_health.assert_called_once_with(mock_event)
+ 
++    @mock.patch('multiprocessing.connection.wait')
+     @mock.patch('octavia.cmd.health_manager.multiproc')
+     @mock.patch('octavia.common.service.prepare_service')
+-    def test_main(self, mock_service, mock_multiprocessing):
++    def test_main(self, mock_service, mock_multiprocessing, mock_wait):
+         mock_listener_proc = mock.MagicMock()
+         mock_health_proc = mock.MagicMock()
+ 
+@@ -72,10 +73,11 @@ class TestHealthManagerCMD(base.TestCase):
+         mock_health_proc.join.assert_called_once_with()
+ 
+     @mock.patch('os.kill')
++    @mock.patch('multiprocessing.connection.wait')
+     @mock.patch('octavia.cmd.health_manager.multiproc')
+     @mock.patch('octavia.common.service.prepare_service')
+     def test_main_keyboard_interrupt(self, mock_service, mock_multiprocessing,
+-                                     mock_kill):
++                                     mock_wait, mock_kill):
+         mock_listener_proc = mock.MagicMock()
+         mock_health_proc = mock.MagicMock()
+         mock_join = mock.MagicMock()
+@@ -94,6 +96,32 @@ class TestHealthManagerCMD(base.TestCase):
+         mock_kill.assert_called_once_with(mock_health_proc.pid,
+                                           signal.SIGINT)
+ 
++    @mock.patch('os.kill')
++    @mock.patch('multiprocessing.connection.wait')
++    @mock.patch('octavia.cmd.health_manager.multiproc')
++    @mock.patch('octavia.common.service.prepare_service')
++    def test_main_child_exits(self, mock_service, mock_multiprocessing,
++                              mock_wait, mock_kill):
++        mock_listener_proc = mock.MagicMock()
++        mock_listener_proc.is_alive.return_value = False
++        mock_listener_proc.exitcode = 1
++        mock_health_proc = mock.MagicMock()
++        mock_health_proc.is_alive.return_value = True
++        mock_multiprocessing.Event.return_value.is_set.return_value = False
++
++        mock_multiprocessing.Process.side_effect = [
++            mock_listener_proc, mock_health_proc]
++
++        self.assertRaises(SystemExit, health_manager.main)
++
++        mock_wait.assert_called_once_with(
++            [mock_listener_proc.sentinel, mock_health_proc.sentinel])
++        mock_multiprocessing.Event.return_value.set.assert_called_once_with()
++        mock_kill.assert_called_once_with(mock_health_proc.pid,
++                                          signal.SIGINT)
++        mock_listener_proc.join.assert_called_once_with()
++        mock_health_proc.join.assert_called_once_with()
++
+     @mock.patch('os.kill')
+     @mock.patch('oslo_config.cfg.CONF.mutate_config_files')
+     def test_handle_mutate_config(self, mock_mutate, mock_kill):
+diff --git a/releasenotes/notes/fix-health-manager-child-exit-1d413354caa04fc2.yaml b/releasenotes/notes/fix-health-manager-child-exit-1d413354caa04fc2.yaml
+new file mode 100644
+index 000000000..3ea425783
+--- /dev/null
++++ b/releasenotes/notes/fix-health-manager-child-exit-1d413354caa04fc2.yaml
+@@ -0,0 +1,7 @@
++---
++fixes:
++  - |
++    Fixed the health manager running on without its heartbeat listener, for
++    example when ``[health_manager]/bind_ip`` was not configured yet at
++    startup. It now exits with an error when one of its processes ends, so
++    the service manager restarts it.
