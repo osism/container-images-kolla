@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 This file was started on December 08, 2025. Changes prior to this date are not included in the CHANGELOG.
 
+## [v0.20261218.0] - 2026-12-18
+
+### Changed
+- Drop keystone 2024.1 ec2credential-ban patch now merged upstream (osism/container-images-kolla#863)
+
+### Fixed
+- Fix encrypted volume transfer failing with HTTP 500 when Keystone domains are configured by ID (osism/container-images-kolla#854)
+- Fix barbican-worker crash loop on 2026.2 caused by lockutils import order (osism/container-images-kolla#855)
+- Backport OVN virtual port parent hostname tracking to fix VIP unreachable after Octavia VRRP failover (osism/container-images-kolla#858)
+- Add ansible-runner to kolla-toolbox so kolla_toolbox masks secrets in its log output on 2025.1 (osism/container-images-kolla#859)
+- Stop octavia health manager when a child process dies so it gets restarted (osism/container-images-kolla#864)
+- Fix regex denial-of-service in keystonemiddleware access_rules path matching (OSSA-2026-052) (osism/container-images-kolla#865)
+- Prevent non-admin owner changes via the glance image update API `add` patch operation (OSSA-2026-061 / CVE-2026-145740) (osism/container-images-kolla#866)
+
+### Removed
+- Drop cinder NetApp NVMe over TCP multipath patch merged upstream (osism/container-images-kolla#862)
+- Drop glance owner-guard patch merged upstream for 2025.2, 2026.1 and 2026.2 (osism/container-images-kolla#868)
+- Drop keystonemiddleware OSSA-2026-052 patch fixed upstream for 2025.2, 2026.1 and 2026.2 (osism/container-images-kolla#869)
+
+### Dependencies
+- ansible 14.6.0 → 14.7.0 (osism/container-images-kolla#857)
+
 ## [v0.20261202.1] - 2026-12-02
 
 ### Added
