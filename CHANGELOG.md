@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 This file was started on December 08, 2025. Changes prior to this date are not included in the CHANGELOG.
 
+## [v0.20261219.0] - 2026-12-19
+
+### Dependencies
+- pyyaml 6.0.4 → 6.0.5 (osism/container-images-kolla#867)
+
 ## [v0.20261218.0] - 2026-12-18
 
 ### Changed
