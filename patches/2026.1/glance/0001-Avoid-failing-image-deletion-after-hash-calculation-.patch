@@ -1,0 +1,234 @@
+From 7177c62fd15664a123bea0c2caca7ba8294da7f8 Mon Sep 17 00:00:00 2001
+From: Nguyen Huu Khoi <nguyenhuukhoinw@gmail.com>
+Date: Sun, 29 Nov 2026 16:06:14 +0700
+Subject: [PATCH] Avoid failing image deletion after hash calculation finishes
+
+A DELETE can read hashing metadata just before CalculateHash removes
+its operation file. cancel_operation then raises ServerError and the
+API returns HTTP 500 even though there is no remaining work to cancel.
+
+Treat cancellation of a finished operation as a no-op. Register the
+operation before publishing the hashing host, keep it registered across
+retries, and acknowledge completion only after metadata cleanup. This
+also closes the startup window where DELETE could observe a hashing
+host before the cancellation file existed.
+
+Add regression coverage for late cancellation, registration before host
+publication, retry lifetime, cleanup ordering and metadata save failure.
+The four new flow regression tests fail against the original methods.
+
+Observed in HashCalculationRemoteDeletionTest.test_hash_calculation_cancelled
+in build 488a064c15b94ebebbd35b7fa2a61de3.
+
+Closes-Bug: #2178440
+Assisted-By: OpenAI ChatGPT
+Change-Id: I00ef6a791fbd0fffcc75bf6462ae9bc76047e7e4
+Signed-off-by: Nguyen Huu Khoi <nguyenhuukhoinw@gmail.com>
+---
+ glance/async_/flows/location_import.py        | 21 +++--
+ glance/task_cancellation_tracker.py           |  7 +-
+ .../unit/async_/flows/test_location_import.py | 81 +++++++++++++++++++
+ .../unit/test_task_cancellation_tracker.py    | 10 ++-
+ ...ncellation-lifecycle-9fe30a2c741bd862.yaml |  9 +++
+ 5 files changed, 116 insertions(+), 12 deletions(-)
+ create mode 100644 releasenotes/notes/hash-cancellation-lifecycle-9fe30a2c741bd862.yaml
+
+diff --git a/glance/async_/flows/location_import.py b/glance/async_/flows/location_import.py
+index e348a4922..e5f45c6cd 100644
+--- a/glance/async_/flows/location_import.py
++++ b/glance/async_/flows/location_import.py
+@@ -92,7 +92,6 @@ class _CalculateHash(task.Task):
+         image.os_hash_value = current_os_hash_value.hexdigest()
+ 
+     def _set_checksum_and_hash(self, image):
+-        tracker.register_operation(self.task_id)
+         retries = 0
+         while retries <= CONF.http_retries and image.os_hash_value is None:
+             retries += 1
+@@ -131,10 +130,6 @@ class _CalculateHash(task.Task):
+                 LOG.debug(_('Failed to calculate checksum of %(image_id)s '
+                             'as image data has been deleted from the '
+                             'backend'), {'image_id': self.image_id})
+-            finally:
+-                tracker.signal_finished(self.task_id)
+-                image.extra_properties.pop('os_glance_hash_op_host', None)
+-                self.image_repo.save(image)
+ 
+     def execute(self):
+         image = self.image_repo.get(self.image_id)
+@@ -147,8 +142,20 @@ class _CalculateHash(task.Task):
+         self_url = CONF.worker_self_reference_url or CONF.public_endpoint
+         if self_url:
+             image.extra_properties['os_glance_hash_op_host'] = self_url
+-        self.image_repo.save(image)
+-        self._set_checksum_and_hash(image)
++        # Register before publishing the hashing host so a DELETE cannot
++        # mistake an operation which has not started for a finished one.
++        tracker.register_operation(self.task_id)
++        try:
++            self.image_repo.save(image)
++            self._set_checksum_and_hash(image)
++        finally:
++            # Keep cancellation available across retries and acknowledge it
++            # only after the worker has finished updating the image.
++            try:
++                image.extra_properties.pop('os_glance_hash_op_host', None)
++                self.image_repo.save(image)
++            finally:
++                tracker.signal_finished(self.task_id)
+ 
+     def revert(self, result, **kwargs):
+         """Set os_hash_algo to None when hash calculation fails
+diff --git a/glance/task_cancellation_tracker.py b/glance/task_cancellation_tracker.py
+index 16a7e7ad4..fcce25823 100644
+--- a/glance/task_cancellation_tracker.py
++++ b/glance/task_cancellation_tracker.py
+@@ -77,9 +77,10 @@ def cancel_operation(operation_id):
+     with lockutils.external_lock('tasks'):
+         operation_path = path_for_op(operation_id)
+         if not os.path.exists(operation_path):
+-            raise exception.ServerError(
+-                "Operation file for %s does not exist, cannot cancel.",
+-                operation_id)
++            # The operation may have finished after the caller read the
++            # image metadata. Operations must register before advertising
++            # themselves as cancellable.
++            return
+         with open(operation_path, 'w') as f:
+             f.write(str(operation_id))
+ 
+diff --git a/glance/tests/unit/async_/flows/test_location_import.py b/glance/tests/unit/async_/flows/test_location_import.py
+index ab3839a62..2e5d2e9e7 100644
+--- a/glance/tests/unit/async_/flows/test_location_import.py
++++ b/glance/tests/unit/async_/flows/test_location_import.py
+@@ -59,6 +59,87 @@ class TestCalculateHashTask(test_utils.BaseTestCase):
+                                               project_id=TENANT1,
+                                               overwrite=False)
+ 
++    @mock.patch.object(task_tracker, 'signal_finished')
++    @mock.patch.object(task_tracker, 'register_operation')
++    def test_cancellation_registered_before_host_published(
++            self, register, finished):
++        self.config(worker_self_reference_url='http://hash-worker')
++        self.image.extra_properties = {}
++        self.image.os_hash_value = None
++        task = import_flow._CalculateHash(
++            TASK_ID1, TASK_TYPE, self.image_repo, IMAGE_ID1, 'sha512')
++
++        def save(image):
++            register.assert_called_once_with(TASK_ID1)
++            finished.assert_not_called()
++
++        self.image_repo.save.side_effect = save
++        with mock.patch.object(task, '_calculate_hash') as calculate:
++            def cancel(image):
++                self.assertEqual('http://hash-worker', image.extra_properties[
++                    'os_glance_hash_op_host'])
++                raise import_flow._HashCalculationCanceled('cancelled')
++
++            calculate.side_effect = cancel
++            self.assertRaises(import_flow._HashCalculationCanceled,
++                              task.execute)
++        self.assertNotIn('os_glance_hash_op_host', self.image.extra_properties)
++        finished.assert_called_once_with(TASK_ID1)
++
++    @mock.patch.object(task_tracker, 'signal_finished')
++    @mock.patch.object(task_tracker, 'register_operation')
++    def test_cancellation_remains_registered_during_retry(
++            self, register, finished):
++        self.config(worker_self_reference_url='http://hash-worker')
++        self.image.extra_properties = {}
++        self.image.os_hash_value = None
++        task = import_flow._CalculateHash(
++            TASK_ID1, TASK_TYPE, self.image_repo, IMAGE_ID1, 'sha512')
++        attempts = []
++
++        def calculate(image):
++            register.assert_called_once_with(TASK_ID1)
++            finished.assert_not_called()
++            self.assertIn('os_glance_hash_op_host', image.extra_properties)
++            attempts.append(True)
++            if len(attempts) == 1:
++                raise IOError('retry download')
++            image.os_hash_value = 'hash'
++
++        with mock.patch.object(task, '_calculate_hash', side_effect=calculate):
++            task.execute()
++        self.assertEqual(2, len(attempts))
++        finished.assert_called_once_with(TASK_ID1)
++        self.assertNotIn('os_glance_hash_op_host', self.image.extra_properties)
++
++    @mock.patch.object(task_tracker, 'signal_finished')
++    @mock.patch.object(task_tracker, 'register_operation')
++    def test_cancellation_acknowledged_after_metadata_cleanup(
++            self, register, finished):
++        self.image.extra_properties = {}
++        self.image.os_hash_value = 'already-calculated'
++        task = import_flow._CalculateHash(
++            TASK_ID1, TASK_TYPE, self.image_repo, IMAGE_ID1, 'sha512')
++
++        def save(image):
++            finished.assert_not_called()
++
++        self.image_repo.save.side_effect = save
++        task.execute()
++        finished.assert_called_once_with(TASK_ID1)
++
++    @mock.patch.object(task_tracker, 'signal_finished')
++    @mock.patch.object(task_tracker, 'register_operation')
++    def test_registration_cleaned_up_on_metadata_save_failure(
++            self, register, finished):
++        self.image.extra_properties = {}
++        self.image_repo.save.side_effect = exception.NotFound()
++        task = import_flow._CalculateHash(
++            TASK_ID1, TASK_TYPE, self.image_repo, IMAGE_ID1, 'sha512')
++        self.assertRaises(exception.NotFound, task.execute)
++        register.assert_called_once_with(TASK_ID1)
++        finished.assert_called_once_with(TASK_ID1)
++
+     @mock.patch.object(task_tracker, 'signal_finished')
+     @mock.patch.object(task_tracker, 'register_operation')
+     def test_execute_calculate_hash(self, mock_register_operation,
+diff --git a/glance/tests/unit/test_task_cancellation_tracker.py b/glance/tests/unit/test_task_cancellation_tracker.py
+index 838ea31ba..c89287e18 100644
+--- a/glance/tests/unit/test_task_cancellation_tracker.py
++++ b/glance/tests/unit/test_task_cancellation_tracker.py
+@@ -89,6 +89,13 @@ class TestTaskCancellationTracker(base.MultiStoreClearingUnitTest):
+             exception.ServerError, tracker.cancel_operation, op_id)
+         self.assertTrue(mock_sleep.called)
+ 
++    def test_cancel_operation_after_completion(self):
++        op_id = 'completed'
++        tracker.register_operation(op_id)
++        tracker.signal_finished(op_id)
++        tracker.cancel_operation(op_id)
++        self.assertFalse(os.path.exists(tracker.path_for_op(op_id)))
++
+     @mock.patch('time.sleep', return_value=None)
+     def test_cancel_operation_eventually_cancels(self, mock_sleep):
+         op_id = 'op7'
+@@ -110,8 +117,7 @@ class TestTaskCancellationTracker(base.MultiStoreClearingUnitTest):
+         mock_exists.return_value = False
+         op_id = 'op8'
+         self.assertFalse(tracker.is_canceled(op_id))
+-        self.assertRaises(
+-            exception.ServerError, tracker.cancel_operation, op_id)
++        tracker.cancel_operation(op_id)
+ 
+     def test_register_operation_creates_directory(self):
+         """Test that register_operation creates parent directory if missing."""
+diff --git a/releasenotes/notes/hash-cancellation-lifecycle-9fe30a2c741bd862.yaml b/releasenotes/notes/hash-cancellation-lifecycle-9fe30a2c741bd862.yaml
+new file mode 100644
+index 000000000..4af457b19
+--- /dev/null
++++ b/releasenotes/notes/hash-cancellation-lifecycle-9fe30a2c741bd862.yaml
+@@ -0,0 +1,9 @@
++---
++fixes:
++  - |
++    Fixes an HTTP 500 error when deleting an image concurrently with the
++    completion of its background hash calculation. Cancellation tracking is
++    registered before publishing the hashing worker, retained across retries,
++    and released after metadata cleanup. A late cancellation request for an
++    already completed operation no longer fails because its tracking file
++    has been removed.
